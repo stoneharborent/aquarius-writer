@@ -62,6 +62,8 @@ export function WindowControls() {
     if (isTauriShell()) void getCurrentWindow().toggleMaximize();
   }, []);
 
+  // `close()`, never `destroy()`: it raises the close-requested event that
+  // `App.tsx` uses to flush unsaved buffers before the window goes (AW-006).
   const close = useCallback(() => {
     if (isTauriShell()) void getCurrentWindow().close();
   }, []);

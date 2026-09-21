@@ -1,7 +1,7 @@
 import { create } from "zustand";
-import { parse, stringify } from "@/lib/frontmatter";
+import { parse, stringifyRaw } from "@/lib/frontmatter";
 import { vault } from "@/lib/vault";
-import { recordAutoVersion, takeSnapshot } from "@/lib/vault/aux";
+import { recordAutoVersion, takeSnapshotDurable } from "@/lib/vault/aux";
 import { countWords } from "@/lib/words";
 import { useConflict } from "@/state/conflictStore";
 import { notices } from "@/state/noticeStore";
@@ -16,6 +16,12 @@ interface OpenDoc {
   raw: string; // full file content (with frontmatter)
   body: string;
   frontmatter: DocFrontMatter;
+  /**
+   * The frontmatter block exactly as it was read, or null when the file has
+   * none. Saves write this back verbatim: the editor edits prose, never
+   * metadata, and the parsed object above is lossy (AW-003).
+   */
+  fmRaw: string | null;
   status: SaveStatus;
   lastSavedAt?: number;
   /**
@@ -29,6 +35,19 @@ interface OpenDoc {
   baseline?: FileStamp;
   /** debounce timer id */
   timer?: ReturnType<typeof setTimeout>;
+  /**
+   * Edit revision. Bumped by every `edit`; a save completion may only
+   * acknowledge the revision it actually wrote (AW-004).
+   */
+  rev: number;
+  /** The revision the disk is known to hold. `rev === savedRev` is "nothing unsaved". */
+  savedRev: number;
+  /**
+   * Identity of this buffer instance. Survives `remapPath`, dies with `evict`,
+   * so a save that started against an older buffer at the same path cannot
+   * acknowledge a newer one.
+   */
+  seq: number;
 }
 
 /** Which version of a conflicted document to keep. */
@@ -49,6 +68,20 @@ interface EditorState {
    * the file they just moved.
    */
   flushUnder: (prefix: string) => Promise<void>;
+  /**
+   * Save every buffer with unsaved text, in every workflow. Resolves to the
+   * paths that still hold unsaved text afterwards — a failed write, or a
+   * conflict waiting on the dialog. The close barrier in `App.tsx` refuses to
+   * let the window go while that list is non-empty (AW-006).
+   */
+  flushAll: () => Promise<{ unsaved: string[] }>;
+  /**
+   * A workflow is being closed or switched away from: save what it has open
+   * and drop its buffers. Buffers are keyed by path alone, so a chapter at
+   * `Drafts/Ch_01.md` in the next vault must not find the last vault's text
+   * sitting under its key (AW-001).
+   */
+  releaseWorkflow: (workflowId: string) => Promise<void>;
   /**
    * Follow a rename or move: re-key the open buffers at or under `from` to
    * their new paths. Without this a renamed document's editor is orphaned —
@@ -74,8 +107,9 @@ interface EditorState {
    * Apply one of the three answers the conflict dialog offers.
    *
    * Whichever version a choice discards is written into the document's version
-   * history *first*, so "nothing is lost" is literally true and the writer can
-   * be told where the other one went.
+   * history *first*, and that write is awaited: if the snapshot cannot be
+   * stored, the resolution does not happen and this rejects, so the dialog
+   * stays up with every character intact (AW-002, AW-005).
    */
   resolveConflict: (path: string, choice: Resolution) => Promise<void>;
 }
@@ -87,14 +121,14 @@ function pathsUnder(docs: Record<string, OpenDoc>, prefix: string): string[] {
 
 const SAVE_DEBOUNCE = 800;
 
-/** The exact text a buffer would write: frontmatter block plus body. */
+/** The exact text a buffer would write: the original frontmatter block plus body. */
 function serialize(doc: OpenDoc): string {
-  return stringify(doc.frontmatter, doc.body);
+  return stringifyRaw(doc.fmRaw, doc.body);
 }
 
 /** A document with unsaved text in it — the state a conflict matters in. */
 function isDirty(doc: OpenDoc): boolean {
-  return doc.status === "dirty" || doc.status === "error" || doc.status === "conflict";
+  return doc.rev !== doc.savedRev;
 }
 
 /**
@@ -115,33 +149,66 @@ function conflictCopyName(path: string): { parent: string; name: string; kind: "
   return { parent, name: `${stem}.conflict`, kind };
 }
 
+/** Saves in flight, one per path. Never two writes to the same file at once. */
+const inflight = new Map<string, Promise<void>>();
+/** Opens in flight, so two clicks on the same row read the file once. */
+const opening = new Map<string, Promise<void>>();
+let nextSeq = 1;
+
 export const useEditor = create<EditorState>((set, get) => ({
   docs: {},
 
   async open(workflowId, path) {
-    if (get().docs[path]) return;
-    const { content, stamp } = await vault().readFileStamped(workflowId, path);
-    const parsed = parse(content);
-    set((s) => ({
-      docs: {
-        ...s.docs,
-        [path]: {
-          workflowId,
-          path,
-          raw: content,
-          body: parsed.body,
-          frontmatter: parsed.frontmatter,
-          status: "clean",
-          baseline: stamp,
+    const existing = get().docs[path];
+    if (existing && existing.workflowId === workflowId) return;
+    const pending = opening.get(path);
+    if (pending) return pending;
+
+    const run = (async () => {
+      if (existing) {
+        // Another vault's chapter is still parked under this key. Its text
+        // belongs to that vault: write it there, then make room. If it will
+        // not write, it stays — this open fails rather than the text going.
+        await get().flushSave(path);
+        const stale = get().docs[path];
+        if (stale && stale.workflowId !== workflowId && isDirty(stale)) {
+          throw new Error(`${path} in the previous vault has unsaved text that could not be written`);
+        }
+        if (stale && stale.workflowId !== workflowId) get().evict(path);
+      }
+      const { content, stamp } = await vault().readFileStamped(workflowId, path);
+      const parsed = parse(content);
+      set((s) => ({
+        docs: {
+          ...s.docs,
+          [path]: {
+            workflowId,
+            path,
+            raw: content,
+            body: parsed.body,
+            frontmatter: parsed.frontmatter,
+            fmRaw: parsed.raw,
+            status: "clean",
+            baseline: stamp,
+            rev: 0,
+            savedRev: 0,
+            seq: nextSeq++,
+          },
         },
-      },
-    }));
-    // The day's baseline for this document. It has to be taken *here* and not
-    // only at save time: a writer who opens a 2,410-word chapter and writes
-    // four hundred words before the first autosave would otherwise have that
-    // first burst swallowed, because the earliest count the day ever saw would
-    // already include it.
-    void useSessions.getState().note(workflowId, path, countWords(parsed.body));
+      }));
+      // The day's baseline for this document. It has to be taken *here* and not
+      // only at save time: a writer who opens a 2,410-word chapter and writes
+      // four hundred words before the first autosave would otherwise have that
+      // first burst swallowed, because the earliest count the day ever saw would
+      // already include it.
+      void useSessions.getState().note(workflowId, path, countWords(parsed.body));
+    })();
+    opening.set(path, run);
+    try {
+      await run;
+    } finally {
+      if (opening.get(path) === run) opening.delete(path);
+    }
   },
 
   edit(path, body) {
@@ -154,66 +221,40 @@ export const useEditor = create<EditorState>((set, get) => ({
     set((s) => ({
       docs: {
         ...s.docs,
-        [path]: { ...doc, body, status: "dirty", timer },
+        [path]: { ...doc, body, status: "dirty", timer, rev: doc.rev + 1 },
       },
     }));
   },
 
   async flushSave(path) {
+    // One write at a time per file. A second caller waits for the first and
+    // then saves again only if there is something newer to save.
+    const prior = inflight.get(path);
+    if (prior) {
+      await prior;
+      const after = get().docs[path];
+      if (!after || !isDirty(after)) return;
+      return get().flushSave(path);
+    }
+
     const doc = get().docs[path];
     if (!doc) return;
-    set((s) => ({ docs: { ...s.docs, [path]: { ...doc, status: "saving" } } }));
+    if (doc.timer) clearTimeout(doc.timer);
+
+    const run = performSave(path, doc);
+    inflight.set(path, run);
     try {
-      const next = serialize(doc);
-      // The baseline is what makes this a *guarded* save. Without one — a
-      // buffer opened before this shipped, or one whose baseline was cleared
-      // by a "Keep mine" — the write behaves exactly as it always did.
-      const result = await vault().writeFile(doc.workflowId, path, next, doc.baseline);
+      await run;
+    } finally {
+      if (inflight.get(path) === run) inflight.delete(path);
+    }
 
-      if (result.status === "conflict") {
-        // Nothing was written. The buffer keeps every character the writer
-        // typed; the dialog decides what happens to it.
-        set((s) => ({ docs: { ...s.docs, [path]: { ...s.docs[path], status: "conflict" } } }));
-        useConflict.getState().raise({
-          workflowId: doc.workflowId,
-          path,
-          mine: next,
-          theirs: result.theirs,
-          at: Date.now(),
-        });
-        return;
-      }
-
-      // Version trail: every save records an auto version (coalesced within
-      // 5 minutes) — the web mirror of the desktop SnapshotStore cadence.
-      recordAutoVersion(doc.workflowId, path, next);
-      // Session trail: where this document's word count stands now, so the
-      // Today panel can subtract it from where the day started. The *body*,
-      // counted the way the footer counts it — a status chip changing must not
-      // read as words written. This is the debounced save, not a keystroke.
-      void useSessions.getState().note(doc.workflowId, path, countWords(doc.body));
-      set((s) => ({
-        docs: {
-          ...s.docs,
-          [path]: {
-            ...s.docs[path],
-            raw: next,
-            baseline: result.stamp,
-            status: "saved",
-            lastSavedAt: Date.now(),
-          },
-        },
-      }));
-      // Fade to "clean" after a moment so the UI doesn't shout "saved" forever.
-      setTimeout(() => {
-        const d = get().docs[path];
-        if (d?.status === "saved") {
-          set((s) => ({ docs: { ...s.docs, [path]: { ...d, status: "clean" } } }));
-        }
-      }, 1200);
-    } catch (e) {
-      console.error("save failed:", e);
-      set((s) => ({ docs: { ...s.docs, [path]: { ...s.docs[path], status: "error" } } }));
+    // Typing carried on while the write was out. Save it now rather than in
+    // another 800 ms: the buffer has been showing "dirty" the whole time and
+    // the writer expects the disk to catch up.
+    const after = get().docs[path];
+    if (after && after.seq === doc.seq && isDirty(after) && after.status === "dirty") {
+      return get().flushSave(path);
     }
   },
 
@@ -221,9 +262,33 @@ export const useEditor = create<EditorState>((set, get) => ({
     const docs = get().docs;
     await Promise.all(
       pathsUnder(docs, prefix)
-        .filter((p) => docs[p].status === "dirty" || docs[p].status === "saving")
+        .filter((p) => isDirty(docs[p]) || docs[p].status === "saving")
         .map((p) => get().flushSave(p)),
     );
+  },
+
+  async flushAll() {
+    const docs = get().docs;
+    const paths = Object.keys(docs).filter((p) => isDirty(docs[p]) || docs[p].status === "saving");
+    await Promise.all(paths.map((p) => get().flushSave(p)));
+    const after = get().docs;
+    return { unsaved: Object.keys(after).filter((p) => isDirty(after[p])) };
+  },
+
+  async releaseWorkflow(workflowId) {
+    const mine = Object.values(get().docs).filter((d) => d.workflowId === workflowId);
+    await Promise.all(mine.filter((d) => isDirty(d)).map((d) => get().flushSave(d.path)));
+    for (const d of mine) {
+      const live = get().docs[d.path];
+      if (!live || live.workflowId !== workflowId) continue;
+      if (isDirty(live)) {
+        // The save failed or is waiting on the conflict dialog. Keep the
+        // buffer: evicting it is the one thing that would lose the text.
+        notices.fail(`${d.path} has unsaved text that could not be written`, "it stays open until it saves");
+        continue;
+      }
+      get().evict(d.path);
+    }
   },
 
   remapPath(from, to) {
@@ -260,7 +325,7 @@ export const useEditor = create<EditorState>((set, get) => ({
       // A save that is in flight is about to move the baseline itself, and
       // reading disk underneath it would compare the new bytes against the
       // old stamp — a conflict with ourselves.
-      if (doc.status === "saving") continue;
+      if (doc.status === "saving" || inflight.has(path)) continue;
 
       let read;
       try {
@@ -274,7 +339,8 @@ export const useEditor = create<EditorState>((set, get) => ({
       // when the loop started: a save may have finished during the read and
       // moved the baseline on, or raised a dialog of its own.
       const live = get().docs[path];
-      if (!live || !live.baseline || live.status === "saving") continue;
+      if (!live || live.workflowId !== workflowId || !live.baseline) continue;
+      if (live.status === "saving" || inflight.has(path)) continue;
       if (read.stamp.hash === live.baseline.hash) continue;
       if (useConflict.getState().pending) return;
 
@@ -290,6 +356,7 @@ export const useEditor = create<EditorState>((set, get) => ({
               raw: read.content,
               body: parsed.body,
               frontmatter: parsed.frontmatter,
+              fmRaw: parsed.raw,
               baseline: read.stamp,
               status: "clean",
             },
@@ -327,25 +394,32 @@ export const useEditor = create<EditorState>((set, get) => ({
     /** Put `content` in the buffer and re-baseline it on `stamp`. */
     const load = (content: string, stamp: FileStamp | undefined, status: SaveStatus) => {
       const parsed = parse(content);
-      set((s) => ({
-        docs: {
-          ...s.docs,
-          [path]: {
-            ...s.docs[path],
-            raw: content,
-            body: parsed.body,
-            frontmatter: parsed.frontmatter,
-            baseline: stamp,
-            status,
-            lastSavedAt: Date.now(),
+      set((s) => {
+        const live = s.docs[path];
+        if (!live) return s;
+        return {
+          docs: {
+            ...s.docs,
+            [path]: {
+              ...live,
+              raw: content,
+              body: parsed.body,
+              frontmatter: parsed.frontmatter,
+              fmRaw: parsed.raw,
+              baseline: stamp,
+              status,
+              savedRev: live.rev,
+              lastSavedAt: Date.now(),
+            },
           },
-        },
-      }));
+        };
+      });
     };
 
     if (choice === "takeTheirs") {
-      // Discards the writer's unsaved text, so it is snapshotted first.
-      takeSnapshot(workflowId, path, "Mine, before taking the disk version", mine);
+      // Discards the writer's unsaved text, so it is snapshotted first — and
+      // the snapshot has to be on disk before anything is thrown away.
+      await takeSnapshotDurable(workflowId, path, "Mine, before taking the disk version", mine);
       const stamped = await v.readFileStamped(workflowId, path);
       load(stamped.content, stamped.stamp, "clean");
       notices.say("Opened the version from disk", "yours is in Versions, as “Mine, before taking the disk version”");
@@ -354,18 +428,23 @@ export const useEditor = create<EditorState>((set, get) => ({
 
     if (choice === "saveMineAsCopy") {
       // Nothing is lost here: mine goes to a new file, theirs stays where it
-      // is and becomes the buffer. So no snapshot — the copy *is* the record.
+      // is and becomes the buffer. So no snapshot — the copy *is* the record,
+      // which is exactly why the buffer is only replaced once the copy exists.
       const { parent, name, kind } = conflictCopyName(path);
       const copy = await writeConflictCopy(workflowId, parent, name, kind, mine);
+      if (!copy) {
+        set((s) => ({ docs: { ...s.docs, [path]: { ...s.docs[path], status: "conflict" } } }));
+        throw new Error("The copy could not be written. Your text is still in the editor; try again, or keep yours.");
+      }
       const stamped = await v.readFileStamped(workflowId, path);
       load(stamped.content, stamped.stamp, "clean");
-      if (copy) notices.say("Your version was saved beside it", copy);
+      notices.say("Your version was saved beside it", copy);
       return;
     }
 
     // keepMine — the writer's text wins and the disk version is overwritten,
-    // so *that* is what gets snapshotted.
-    takeSnapshot(workflowId, path, "Theirs, before keeping mine", theirs);
+    // so *that* is what gets snapshotted, durably, before the overwrite.
+    await takeSnapshotDurable(workflowId, path, "Theirs, before keeping mine", theirs);
     // No baseline: this is the deliberate force-write. The buffer picks up the
     // stamp of what it just wrote, so the next ordinary save is guarded again.
     const result = await v.writeFile(workflowId, path, mine, null);
@@ -376,12 +455,106 @@ export const useEditor = create<EditorState>((set, get) => ({
 }));
 
 /**
+ * One write of one buffer, as it stood when the call started.
+ *
+ * On completion it acknowledges only `snapshot.rev`. If the writer typed while
+ * the write was out, the buffer stays "dirty" (with its baseline moved on to
+ * what is now on disk) and `flushSave` saves again straight away. If the
+ * buffer was evicted, re-keyed or replaced meanwhile, the completion touches
+ * nothing (AW-004).
+ */
+async function performSave(path: string, snapshot: OpenDoc): Promise<void> {
+  const set = useEditor.setState;
+  const get = useEditor.getState;
+  const { workflowId, rev, seq } = snapshot;
+
+  set((s) => {
+    const live = s.docs[path];
+    if (!live || live.seq !== seq) return s;
+    return { docs: { ...s.docs, [path]: { ...live, status: "saving", timer: undefined } } };
+  });
+
+  /** The buffer this write belongs to, if it is still the one at `path`. */
+  const owner = () => {
+    const live = get().docs[path];
+    return live && live.seq === seq && live.workflowId === workflowId ? live : undefined;
+  };
+
+  try {
+    const next = serialize(snapshot);
+    // The baseline is what makes this a *guarded* save. Without one — a
+    // buffer opened before this shipped, or one whose baseline was cleared
+    // by a "Keep mine" — the write behaves exactly as it always did.
+    const result = await vault().writeFile(workflowId, path, next, snapshot.baseline);
+
+    const live = owner();
+    if (!live) return;
+
+    if (result.status === "conflict") {
+      // Nothing was written. The buffer keeps every character the writer
+      // typed; the dialog decides what happens to it.
+      set((s) => ({ docs: { ...s.docs, [path]: { ...s.docs[path], status: "conflict" } } }));
+      useConflict.getState().raise({
+        workflowId,
+        path,
+        mine: serialize(live),
+        theirs: result.theirs,
+        at: Date.now(),
+      });
+      return;
+    }
+
+    // Version trail: every save records an auto version (coalesced within
+    // 5 minutes) — the web mirror of the desktop SnapshotStore cadence.
+    recordAutoVersion(workflowId, path, next);
+    // Session trail: where this document's word count stands now, so the
+    // Today panel can subtract it from where the day started. The *body*,
+    // counted the way the footer counts it — a status chip changing must not
+    // read as words written. This is the debounced save, not a keystroke.
+    void useSessions.getState().note(workflowId, path, countWords(snapshot.body));
+
+    const upToDate = live.rev === rev;
+    set((s) => {
+      const d = s.docs[path];
+      if (!d || d.seq !== seq) return s;
+      return {
+        docs: {
+          ...s.docs,
+          [path]: {
+            ...d,
+            raw: next,
+            baseline: result.stamp,
+            savedRev: rev,
+            status: upToDate ? "saved" : "dirty",
+            lastSavedAt: Date.now(),
+          },
+        },
+      };
+    });
+    if (!upToDate) return;
+
+    // Fade to "clean" after a moment so the UI doesn't shout "saved" forever.
+    setTimeout(() => {
+      const d = get().docs[path];
+      if (d && d.seq === seq && d.status === "saved" && !isDirty(d)) {
+        set((s) => ({ docs: { ...s.docs, [path]: { ...d, status: "clean" } } }));
+      }
+    }, 1200);
+  } catch (e) {
+    console.error("save failed:", e);
+    const live = owner();
+    if (!live) return;
+    set((s) => ({ docs: { ...s.docs, [path]: { ...s.docs[path], status: "error" } } }));
+  }
+}
+
+/**
  * Make the `.conflict` copy through the vault store, so the sidebar's tree
  * gains the row the same way it would for any other new file.
  *
  * Imported lazily: `vaultStore` imports this module, and a static import back
  * would be a cycle. Resolves to the copy's path, or null if it could not be
- * written — in which case "Keep mine" is still available and nothing is lost.
+ * written — in which case the caller must leave the buffer alone.
  */
 async function writeConflictCopy(
   workflowId: string,

@@ -43,6 +43,21 @@ export function parse(input: string): ParsedDoc {
   };
 }
 
+/**
+ * Put a body back under the *exact* frontmatter it was read with.
+ *
+ * `parse` understands flat `key: value` pairs and `|` blocks and nothing else;
+ * a YAML list or a nested mapping comes out of `parseYaml` missing. Writing the
+ * parsed object back would therefore delete a writer's `tags:` list on the
+ * first prose edit (review 2026-09-21, AW-003). The editor never changes
+ * frontmatter itself — status and synopsis edits go through the backend — so
+ * when it has the raw block it writes that block, byte for byte.
+ */
+export function stringifyRaw(raw: string | null, body: string): string {
+  if (raw === null) return body;
+  return [FENCE, raw, FENCE, "", body].join("\n");
+}
+
 export function stringify(fm: DocFrontMatter, body: string): string {
   const keys = Object.keys(fm);
   if (keys.length === 0) return body;

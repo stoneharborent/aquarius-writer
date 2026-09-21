@@ -51,14 +51,28 @@ export function recordAutoVersion(wf: string, path: string, body: string) {
   }
 }
 
-export function takeSnapshot(wf: string, path: string, label: string, body: string) {
+function snapshotList(wf: string, path: string, label: string, body: string): VersionEntry[] {
   const all = [...listVersions(wf, path)];
   all.unshift({
     id: `s${Date.now().toString(36)}`,
     at: Date.now(), label: label || "Snapshot", named: true,
     words: countWords(body), body,
   });
-  auxBackend().saveVersions(wf, path, all);
+  return all;
+}
+
+export function takeSnapshot(wf: string, path: string, label: string, body: string) {
+  auxBackend().saveVersions(wf, path, snapshotList(wf, path, label, body));
+}
+
+/**
+ * `takeSnapshot`, but the promise resolves only once the version is stored,
+ * and rejects if it is not. For the actions that are about to throw a version
+ * away — conflict resolution, restore — the snapshot is the guarantee, so it
+ * has to be real before the destructive step runs (review 2026-09-21, AW-005).
+ */
+export function takeSnapshotDurable(wf: string, path: string, label: string, body: string): Promise<void> {
+  return auxBackend().saveVersionsDurable(wf, path, snapshotList(wf, path, label, body));
 }
 
 /** Restore `versionId`; the current text is snapshotted first (desktop rule). */
@@ -67,7 +81,9 @@ export async function restoreVersion(
 ): Promise<string | null> {
   const v = listVersions(wf, path).find((x) => x.id === versionId);
   if (!v) return null;
-  takeSnapshot(wf, path, "Before restore", currentBody);
+  // Awaited: the restore overwrites the current text, so its snapshot must be
+  // on disk first, or the restore does not happen.
+  await takeSnapshotDurable(wf, path, "Before restore", currentBody);
   await vault().writeFile(wf, path, v.body);
   return v.body;
 }

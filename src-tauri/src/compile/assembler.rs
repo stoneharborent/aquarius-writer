@@ -25,8 +25,12 @@ use crate::vault::{frontmatter, paths};
 use std::path::Path;
 
 /// Where the text comes from.
+// `rename_all` names the *variants*; the fields inside a struct variant need
+// `rename_all_fields`, or the renderer's `manuscriptId` / `draftId` are silently
+// unknown keys and both default to None — every compile of a non-default draft
+// fell back to the first manuscript (review 2026-09-21, AW-010).
 #[derive(serde::Deserialize, Clone, Debug, PartialEq)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Source {
     /// A manuscript's chapters, in the order `workflow.json` records. An
     /// explicit `draftId` uses that draft's cut instead of the manuscript's.
@@ -473,6 +477,34 @@ mod tests {
             goals: Goals::default(),
             extra: Default::default(),
         }
+    }
+
+    #[test]
+    fn the_request_the_renderer_sends_selects_the_draft_and_manuscript_it_names() {
+        // The exact shape of `src/types/compile.ts`: camelCase keys.
+        let s: Source = serde_json::from_str(
+            r#"{"kind":"manuscript","manuscriptId":"m1","draftId":"d1"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s,
+            Source::Manuscript { manuscript_id: Some("m1".into()), draft_id: Some("d1".into()) }
+        );
+        assert_eq!(resolve(&wf(), &s).unwrap(), vec!["Drafts/Ch_02.md", "Drafts/Ch_01.md"]);
+
+        // Explicit nulls and absent keys both mean "the default".
+        let nulls: Source =
+            serde_json::from_str(r#"{"kind":"manuscript","manuscriptId":null,"draftId":null}"#).unwrap();
+        let absent: Source = serde_json::from_str(r#"{"kind":"manuscript"}"#).unwrap();
+        assert_eq!(nulls, Source::Manuscript { manuscript_id: None, draft_id: None });
+        assert_eq!(absent, nulls);
+
+        // A named manuscript with no draft compiles that manuscript's order.
+        let m: Source = serde_json::from_str(r#"{"kind":"manuscript","manuscriptId":"m1"}"#).unwrap();
+        assert_eq!(resolve(&wf(), &m).unwrap(), vec!["Drafts/Ch_01.md", "Drafts/Ch_02.md"]);
+
+        let d: Source = serde_json::from_str(r#"{"kind":"document","path":"Notes/Idea.md"}"#).unwrap();
+        assert_eq!(d, Source::Document { path: "Notes/Idea.md".into() });
     }
 
     #[test]

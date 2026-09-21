@@ -49,7 +49,52 @@ pub fn resolve_in_root(root: &Path, rel: &str) -> Result<PathBuf, PathError> {
             out.push(part);
         }
     }
+    refuse_symlinks(root, &out)?;
     Ok(out)
+}
+
+/// The symlink policy: **a vault path never passes through a symlink.**
+///
+/// The component check above is lexical. A directory symlink inside the vault
+/// that points outside it passes that check and would let a read or write
+/// through to wherever it points (review 2026-09-21, AW-009). So every
+/// component of the resolved path that exists is inspected with
+/// `symlink_metadata`, which does not follow links, and a link anywhere on
+/// the way is refused. The root itself may be a link — a writer is allowed to
+/// choose one as their vault — so the walk starts below it; a canonical
+/// containment check on the deepest existing ancestor covers the root's own
+/// target moving.
+///
+/// This is a check at the operation boundary, not a lock: a link planted
+/// between this call and the file operation is not caught. Closing that window
+/// means opening with `O_NOFOLLOW` at every level, which the atomic writer does
+/// not do yet.
+fn refuse_symlinks(root: &Path, resolved: &Path) -> Result<(), PathError> {
+    let mut cur = root.to_path_buf();
+    let mut deepest_existing = root.to_path_buf();
+    let rel = resolved.strip_prefix(root).unwrap_or(resolved);
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(PathError(format!(
+                    "path goes through a symbolic link, which a vault path may not: {}",
+                    cur.display()
+                )))
+            }
+            Ok(_) => deepest_existing = cur.clone(),
+            Err(_) => break,
+        }
+    }
+    if let (Ok(root_real), Ok(deep_real)) = (root.canonicalize(), deepest_existing.canonicalize()) {
+        if !deep_real.starts_with(&root_real) {
+            return Err(PathError(format!(
+                "path resolves outside the workflow: {}",
+                resolved.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Turn an absolute path back into a `/`-separated vault path.
@@ -258,6 +303,29 @@ mod tests {
         assert!(resolve_in_root(root, "Drafts/../../etc/passwd").is_err());
         assert!(resolve_in_root(root, "/etc/passwd").is_err());
         assert!(resolve_in_root(root, "").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_vault_is_refused_at_the_boundary() {
+        use std::os::unix::fs::symlink;
+        let outside = crate::testutil::TempDir::new("paths-outside");
+        outside.write("secret.md", "not yours");
+        let vault = crate::testutil::TempDir::new("paths-vault");
+        vault.write("Drafts/Ch_01.md", "mine");
+        symlink(outside.path(), vault.path().join("link")).unwrap();
+        symlink(outside.path().join("secret.md"), vault.path().join("Drafts/alias.md")).unwrap();
+
+        // Through a linked directory, to an existing file or a new one.
+        assert!(resolve_in_root(vault.path(), "link/secret.md").is_err());
+        assert!(resolve_in_root(vault.path(), "link/new.md").is_err());
+        // A linked file, and the link itself.
+        assert!(resolve_in_root(vault.path(), "Drafts/alias.md").is_err());
+        assert!(resolve_in_root(vault.path(), "link").is_err());
+        // Ordinary paths, existing and not yet existing, still resolve.
+        assert!(resolve_in_root(vault.path(), "Drafts/Ch_01.md").is_ok());
+        assert!(resolve_in_root(vault.path(), "Drafts/Ch_02.md").is_ok());
+        assert!(resolve_in_root(vault.path(), "Notes/Later/Idea.md").is_ok());
     }
 
     #[test]

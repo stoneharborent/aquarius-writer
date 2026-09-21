@@ -45,6 +45,8 @@ export interface AuxBackend {
   hydrate(wf: string): Promise<void>;
   listVersions(wf: string, path: string): VersionEntry[];
   saveVersions(wf: string, path: string, list: VersionEntry[]): void;
+  /** `saveVersions` that resolves when the list is stored and rejects when it is not. */
+  saveVersionsDurable(wf: string, path: string, list: VersionEntry[]): Promise<void>;
   listComments(wf: string, path: string): CommentEntry[];
   saveComments(wf: string, path: string, list: CommentEntry[]): void;
   listTrash(wf: string): TrashEntry[];
@@ -114,6 +116,11 @@ function writeLS(key: string, value: unknown) {
   } catch { /* storage full / disabled — features degrade to session-only */ }
 }
 
+/** `writeLS` for the writes a caller must hear about: throws on failure. */
+function writeLSStrict(key: string, value: unknown) {
+  localStorage.setItem(key, JSON.stringify(value));
+}
+
 const VKEY = (wf: string, path: string) => `aq.versions.${wf}.${path}`;
 const CKEY = (wf: string, path: string) => `aq.comments.${wf}.${path}`;
 const TKEY = (wf: string) => `aq.trash.${wf}`;
@@ -130,6 +137,7 @@ function createBrowserAuxBackend(): AuxBackend {
     async hydrate() { /* localStorage is already "loaded" */ },
     listVersions: (wf, path) => readLS<VersionEntry[]>(VKEY(wf, path), []),
     saveVersions: (wf, path, list) => writeLS(VKEY(wf, path), list),
+    async saveVersionsDurable(wf, path, list) { writeLSStrict(VKEY(wf, path), list); },
     listComments: (wf, path) => readLS<CommentEntry[]>(CKEY(wf, path), []),
     saveComments: (wf, path, list) => writeLS(CKEY(wf, path), list),
     listTrash: (wf) => readLS<TrashEntry[]>(TKEY(wf), []),
@@ -250,6 +258,14 @@ function createDiskAuxBackend(): AuxBackend {
     saveVersions(wf, path, list) {
       versions.set(docKey(wf, path), list);
       bg("saveVersions", invoke("aux_save_versions", { workflowId: wf, relPath: path, entries: list }));
+    },
+
+    // The in-memory list is only updated once the disk has it: a caller that
+    // awaits this and then discards a version must never be told "stored"
+    // by a cache the write failed to back.
+    async saveVersionsDurable(wf, path, list) {
+      await invoke("aux_save_versions", { workflowId: wf, relPath: path, entries: list });
+      versions.set(docKey(wf, path), list);
     },
 
     listComments: (wf, path) => comments.get(docKey(wf, path)) ?? [],

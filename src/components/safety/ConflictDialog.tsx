@@ -34,12 +34,13 @@ export function ConflictDialog() {
   const choose = (choice: Resolution) => {
     if (busy) return;
     setBusy(choice);
+    // The dialog closes only when the resolution went through. A failure —
+    // the protective snapshot or the conflict copy could not be written —
+    // leaves it up with both versions still in hand (AW-002, AW-005).
     void resolveConflict(pending.path, choice)
+      .then(() => resolve())
       .catch((e) => notices.fail("Could not resolve the conflict", e))
-      .finally(() => {
-        setBusy(null);
-        resolve();
-      });
+      .finally(() => setBusy(null));
   };
 
   return (

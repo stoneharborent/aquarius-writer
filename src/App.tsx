@@ -14,6 +14,10 @@ import { useShell } from "@/state/shellStore";
 import { useGlobalShortcuts, type Shortcut, mod } from "@/lib/shortcuts";
 import { stepEditorZoom } from "@/lib/markdown/editor-zoom";
 import { getPopoutPath } from "@/lib/popout";
+import { isTauriShell } from "@/lib/platform";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useEditor } from "@/state/editorStore";
+import { notices } from "@/state/noticeStore";
 import { PopoutWindow } from "@/components/popout/PopoutWindow";
 
 export default function App() {
@@ -118,6 +122,42 @@ export default function App() {
   ], [overlay, setView, popout, popoutPath, shell, vault]);
 
   useGlobalShortcuts(shortcuts);
+
+  // The close barrier (AW-006). Closing the window — our own button, the
+  // window manager's, or a quit — arrives here as a close request. Nothing
+  // is destroyed until every unsaved buffer has been written; if one cannot
+  // be, the window stays and says so. `window.close()` raises this event;
+  // only `destroy()` bypasses it, and only this handler calls that.
+  useEffect(() => {
+    if (!isTauriShell() || popoutPath) return;
+    const win = getCurrentWindow();
+    let closing = false;
+    const off = win.onCloseRequested(async (event) => {
+      event.preventDefault();
+      if (closing) return;
+      closing = true;
+      try {
+        const { unsaved } = await useEditor.getState().flushAll();
+        if (unsaved.length > 0) {
+          notices.fail(
+            unsaved.length === 1
+              ? `${unsaved[0]} has not been saved`
+              : `${unsaved.length} documents have not been saved`,
+            "the window stays open until they are — resolve the conflict or fix the storage error, then close again",
+          );
+          return;
+        }
+        await win.destroy();
+      } catch (e) {
+        notices.fail("Could not save before closing", e);
+      } finally {
+        closing = false;
+      }
+    });
+    return () => {
+      void off.then((unlisten) => unlisten());
+    };
+  }, [popoutPath]);
 
   // Popout child window: bypass all chrome, render the doc directly.
   if (popoutPath) {

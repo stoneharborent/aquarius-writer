@@ -498,6 +498,12 @@ export const useVault = create<VaultState>((set, get) => ({
   async openWorkflow(id, opts) {
     const quiet = opts?.quiet === true;
     set({ loading: true, error: null });
+    // The previous vault's buffers are keyed by relative path, and the next
+    // vault may have the same paths. Save and drop them first (AW-001).
+    const previous = get().current;
+    if (previous && previous.id !== id) {
+      await useEditor.getState().releaseWorkflow(previous.id);
+    }
     try {
       const { workflow, tree } = await vault().loadWorkflow(id);
       // Version history, comments and trash for this workflow. Awaited so the
@@ -539,6 +545,8 @@ export const useVault = create<VaultState>((set, get) => ({
   },
 
   closeWorkflow() {
+    const closing = get().current?.id;
+    if (closing) void useEditor.getState().releaseWorkflow(closing);
     stopWatching();
     writeLastWorkflow(null);
     useFavorites.getState().clear();
