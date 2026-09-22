@@ -66,11 +66,22 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing the last window ends the process, but the listener is
-            // ours to close politely — and on a platform where the app can
-            // outlive its window, an orphaned open port would be a surprise.
-            if matches!(event, tauri::WindowEvent::Destroyed) {
-                let app = window.app_handle().clone();
+            if !matches!(event, tauri::WindowEvent::Destroyed) {
+                return;
+            }
+            let app = window.app_handle().clone();
+            // Whatever window went, its watch subscriptions go with it — and
+            // only its own: the watch stays for any other window on that vault.
+            app.state::<AppState>().unwatch_window(window.label());
+            // The MCP listener and the terminals belong to the main window.
+            // Until stage 3 this ran for *every* window, so closing a popout
+            // stopped the MCP server and killed every terminal in the main
+            // window. The main window closes its popouts before it goes
+            // (App.tsx), so this is also the last window.
+            if window.label() == MAIN_WINDOW {
+                // Closing the last window ends the process, but the listener
+                // is ours to close politely — and on a platform where the app
+                // can outlive its window, an orphaned port would be a surprise.
                 mcp::stop(&app);
                 // Same reason, louder: an orphaned shell is a live process
                 // with the writer's privileges and no window attached to it.
@@ -143,8 +154,48 @@ pub fn run() {
             commands::semantic_search,
             commands::semantic_reindex,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Aquarius Writer");
+        .build(tauri::generate_context!())
+        .expect("error while building Aquarius Writer")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+                route_quit(app, code, &api);
+            }
+        });
+}
+
+/// The main window's label, from `tauri.conf.json`.
+const MAIN_WINDOW: &str = "main";
+
+/// A quit that did not come through a window's close button.
+///
+/// `code: None` is a quit the runtime raised — the last window closing, or a
+/// platform quit (⌘Q / the app menu's Quit on macOS) that never sends the
+/// windows a close request. With windows still open that would end the
+/// process around their close barriers and lose unsaved text, so the exit is
+/// held and turned into a close request on the main window instead; its
+/// barrier (App.tsx) closes the popouts, saves, and destroys itself, and the
+/// exit that follows finds no windows and goes through. `Some(code)` is our own
+/// `app.exit` (the updater's restart), which is deliberate and not held.
+fn route_quit(app: &tauri::AppHandle, code: Option<i32>, api: &tauri::ExitRequestApi) {
+    if code.is_some() {
+        return;
+    }
+    let windows = app.webview_windows();
+    if windows.is_empty() {
+        return;
+    }
+    api.prevent_exit();
+    match windows.get(MAIN_WINDOW) {
+        Some(main) => {
+            let _ = main.close();
+        }
+        // No main window, only popouts: each closes through its own barrier.
+        None => {
+            for w in windows.values() {
+                let _ = w.close();
+            }
+        }
+    }
 }
 
 /// `AQ_DEV_VAULT=/path/to/folder npm run tauri:dev` opens that folder on

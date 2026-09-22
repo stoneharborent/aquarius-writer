@@ -1,6 +1,8 @@
 //! Filesystem operations on a vault: reading, writing, binaries, trash, watch.
 
 pub mod atomic;
+#[cfg(unix)]
+pub mod confined;
 pub mod stamp;
 pub mod trash;
 pub mod watcher;
@@ -12,6 +14,7 @@ use std::path::Path;
 /// Lossy on purpose: a stray invalid byte in an old note should show the note,
 /// not an error dialog. Saving that note writes back what the editor holds,
 /// and an untouched file is never rewritten (see `atomic::write_atomic`).
+#[cfg(test)]
 pub fn read_text(path: &Path) -> std::io::Result<String> {
     let bytes = std::fs::read(path)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -19,6 +22,38 @@ pub fn read_text(path: &Path) -> std::io::Result<String> {
 
 pub fn read_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
+}
+
+/// Read a vault document by its vault-relative path, never following a link
+/// below the root (`confined`). Off Unix, the path-based read after
+/// `resolve_in_root`'s check.
+pub fn read_doc(root: &Path, rel: &str) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    return confined::read(root, rel);
+    #[cfg(not(unix))]
+    return std::fs::read(root.join(rel));
+}
+
+/// Atomically replace a vault document by its vault-relative path (`confined`).
+pub fn write_doc(root: &Path, rel: &str, bytes: &[u8]) -> std::io::Result<atomic::WriteOutcome> {
+    #[cfg(unix)]
+    return confined::write_atomic(root, rel, bytes);
+    #[cfg(not(unix))]
+    return atomic::write_atomic(&root.join(rel), bytes);
+}
+
+/// Create a vault document that must not exist yet (`confined::create_new`).
+pub fn create_doc(root: &Path, rel: &str, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return confined::create_new(root, rel, bytes);
+    #[cfg(not(unix))]
+    {
+        let path = root.join(rel);
+        if path.exists() {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "already exists"));
+        }
+        atomic::write_atomic(&path, bytes).map(|_| ())
+    }
 }
 
 /// Content type for the data-URL fallback in `resolveAssetUrl`.

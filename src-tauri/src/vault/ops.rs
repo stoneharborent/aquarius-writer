@@ -17,6 +17,12 @@
 
 use crate::aux_store;
 use crate::fs_ops::atomic::{write_atomic, WriteOutcome};
+use crate::fs_ops::write_doc;
+
+/// Serializes document writes across every caller in the process — the main
+/// window, popouts and the MCP server's threads — so a guarded write's hash
+/// check and its rename cannot interleave with another write.
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use crate::fs_ops::stamp;
 use crate::fs_ops::watcher::SelfWrites;
 use crate::model::{FileRead, FileStamp, WriteResult, Workflow};
@@ -83,7 +89,7 @@ pub fn read_file(root: &Path, rel: &str) -> OpResult<FileRead> {
     if !path.is_file() {
         return Err(format!("no document at {rel}"));
     }
-    let bytes = crate::fs_ops::read_bytes(&path).map_err(|e| format!("{rel}: {e}"))?;
+    let bytes = crate::fs_ops::read_doc(root, rel).map_err(|e| format!("{rel}: {e}"))?;
     Ok(FileRead {
         path: rel.to_string(),
         content: String::from_utf8_lossy(&bytes).into_owned(),
@@ -162,8 +168,9 @@ pub fn write_document(
     self_writes: &SelfWrites,
 ) -> OpResult<WriteReport> {
     let path = resolve(root, rel)?;
+    let _serial = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     self_writes.record(&path);
-    let outcome = write_atomic(&path, content.as_bytes()).map_err(|e| format!("{rel}: {e}"))?;
+    let outcome = write_doc(root, rel, content.as_bytes()).map_err(|e| format!("{rel}: {e}"))?;
     Ok(WriteReport {
         path: rel.to_string(),
         changed: outcome == WriteOutcome::Written,
@@ -251,6 +258,10 @@ fn write_guarded(
     self_writes: &SelfWrites,
 ) -> OpResult<WriteResult> {
     let path = resolve(root, rel)?;
+    // Check and write as one step. Without this, two windows or an MCP client
+    // saving the same file could both pass the hash check before either
+    // renames, and the second would overwrite the first unguarded.
+    let _serial = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let on_disk = stamp::stamp_of(&path);
     let next_hash = stamp::hash_bytes(content.as_bytes());
 
@@ -265,7 +276,9 @@ fn write_guarded(
                     stamp: current.clone(),
                 });
             }
-            let theirs = crate::fs_ops::read_text(&path).map_err(|e| format!("{rel}: {e}"))?;
+            let theirs = crate::fs_ops::read_doc(root, rel)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .map_err(|e| format!("{rel}: {e}"))?;
             return Ok(WriteResult::Conflict {
                 path: rel.to_string(),
                 theirs,
@@ -287,7 +300,9 @@ fn write_guarded(
     // protecting from it.
     let replacing = on_disk.as_ref().filter(|s| s.hash != next_hash);
     if let (Some(label), Some(_)) = (snapshot_label, replacing) {
-        let text = crate::fs_ops::read_text(&path).map_err(|e| format!("{rel}: {e}"))?;
+        let text = crate::fs_ops::read_doc(root, rel)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .map_err(|e| format!("{rel}: {e}"))?;
         if let Err(e) =
             aux_store::snapshot_document(root, rel, label, &text, crate::vault::registry::now_ms())
         {
@@ -299,7 +314,7 @@ fn write_guarded(
     }
 
     self_writes.record(&path);
-    let outcome = write_atomic(&path, content.as_bytes()).map_err(|e| format!("{rel}: {e}"))?;
+    let outcome = write_doc(root, rel, content.as_bytes()).map_err(|e| format!("{rel}: {e}"))?;
     Ok(WriteResult::Written {
         path: rel.to_string(),
         changed: outcome == WriteOutcome::Written,
@@ -340,11 +355,17 @@ pub fn create_document(
             return Err(format!("{rel}: that name is reserved for app temporaries"));
         }
     }
-    if path.exists() {
-        return Err(format!("{rel} already exists — use write_document to replace it"));
-    }
+    let _serial = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     self_writes.record(&path);
-    write_atomic(&path, content.as_bytes()).map_err(|e| format!("{rel}: {e}"))?;
+    // Exclusive: a file that appeared since the caller looked is refused, not
+    // replaced (the old `exists()` check then rename was a race).
+    crate::fs_ops::create_doc(root, rel, content.as_bytes()).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("{rel} already exists — use write_document to replace it")
+        } else {
+            format!("{rel}: {e}")
+        }
+    })?;
     Ok(WriteReport { path: rel.to_string(), changed: true, bytes: content.len() })
 }
 

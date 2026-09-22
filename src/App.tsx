@@ -9,13 +9,14 @@ import { Notices } from "@/components/notices/Notices";
 import { useVault } from "@/state/vaultStore";
 import { useUpdates } from "@/state/updateStore";
 import { useOverlay } from "@/state/overlayStore";
-import { usePopout } from "@/state/popoutStore";
+import { POPOUT_REFUSED_EVENT, usePopout } from "@/state/popoutStore";
 import { useShell } from "@/state/shellStore";
 import { useGlobalShortcuts, type Shortcut, mod } from "@/lib/shortcuts";
 import { stepEditorZoom } from "@/lib/markdown/editor-zoom";
-import { getPopoutPath } from "@/lib/popout";
+import { closeThisWindow, getPopoutPath, getPopoutWorkflowId } from "@/lib/popout";
 import { isTauriShell } from "@/lib/platform";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { emit } from "@tauri-apps/api/event";
 import { useEditor } from "@/state/editorStore";
 import { notices } from "@/state/noticeStore";
 import { PopoutWindow } from "@/components/popout/PopoutWindow";
@@ -110,36 +111,57 @@ export default function App() {
       match: (e) => mod(e) && e.ctrlKey && e.key.toLowerCase() === "o",
       run: () => {
         if (popoutPath) {
-          window.close();
+          void closeThisWindow();
           return;
         }
-        const selectedPath = vault().selectedPath;
-        if (selectedPath) {
-          if (popout().isPopped(selectedPath)) popout().reattach(selectedPath);
-          else popout().popOut(selectedPath);
+        const { selectedPath, current: open } = vault();
+        if (selectedPath && open) {
+          if (popout().isPopped(open.id, selectedPath)) popout().reattach(open.id, selectedPath);
+          else void popout().popOut(open.id, selectedPath);
         }
       } },
   ], [overlay, setView, popout, popoutPath, shell, vault]);
 
   useGlobalShortcuts(shortcuts);
 
-  // The close barrier (AW-006). Closing the window — our own button, the
-  // window manager's, or a quit — arrives here as a close request. Nothing
-  // is destroyed until every unsaved buffer has been written; if one cannot
-  // be, the window stays and says so. `window.close()` raises this event;
-  // only `destroy()` bypasses it, and only this handler calls that.
+  // The close barrier (AW-006), for the main window and for every popout.
+  // Closing a window — our own button, the window manager's, reattach, or a
+  // quit (the shell turns ⌘Q into a close request on the main window, see
+  // `lib.rs`) — arrives here as a close request. Nothing is destroyed until
+  // every unsaved buffer in it has been written; if one cannot be, the window
+  // stays and says so. The main window first closes its popouts through
+  // *their* barriers, and stays if any of them refuses. `window.close()`
+  // raises this event; only `destroy()` bypasses it, and only this handler
+  // calls that.
   useEffect(() => {
-    if (!isTauriShell() || popoutPath) return;
+    if (!isTauriShell()) return;
     const win = getCurrentWindow();
     let closing = false;
+    const refuse = (what: string, why: unknown) => {
+      notices.fail(what, why);
+      // The host is waiting to hear whether this popout went.
+      if (popoutPath) void emit(POPOUT_REFUSED_EVENT, { label: win.label }).catch(() => {});
+    };
     const off = win.onCloseRequested(async (event) => {
       event.preventDefault();
       if (closing) return;
       closing = true;
       try {
+        if (!popoutPath) {
+          const stillOpen = await usePopout.getState().closeAll();
+          if (stillOpen.length > 0) {
+            refuse(
+              stillOpen.length === 1
+                ? `${stillOpen[0]} is still open in its own window`
+                : `${stillOpen.length} popped-out documents are still open`,
+              "their text could not be saved — resolve it in that window, then close again",
+            );
+            return;
+          }
+        }
         const { unsaved } = await useEditor.getState().flushAll();
         if (unsaved.length > 0) {
-          notices.fail(
+          refuse(
             unsaved.length === 1
               ? `${unsaved[0]} has not been saved`
               : `${unsaved.length} documents have not been saved`,
@@ -149,7 +171,7 @@ export default function App() {
         }
         await win.destroy();
       } catch (e) {
-        notices.fail("Could not save before closing", e);
+        refuse("Could not save before closing", e);
       } finally {
         closing = false;
       }
@@ -159,21 +181,30 @@ export default function App() {
     };
   }, [popoutPath]);
 
-  // Popout child window: bypass all chrome, render the doc directly.
-  if (popoutPath) {
-    return <PopoutWindow path={popoutPath} />;
-  }
-
   // Launch straight into the last workflow instead of the welcome screen.
   useEffect(() => {
-    void bootstrap();
-  }, [bootstrap]);
+    if (!popoutPath) void bootstrap();
+  }, [bootstrap, popoutPath]);
 
   // One quiet look for a newer version, on AquariusOS only. It says nothing
   // unless it finds something, and nothing at all if it cannot reach GitHub.
   useEffect(() => {
-    void startUpdates();
-  }, [startUpdates]);
+    if (!popoutPath) void startUpdates();
+  }, [startUpdates, popoutPath]);
+
+  // Popout child window: no main chrome, just the document — plus the dialogs
+  // and notices, so a conflict or a refused close in a popout is visible there.
+  // After every hook, so both kinds of window call the same hooks in order.
+  if (popoutPath) {
+    return (
+      <>
+        <PopoutWindow path={popoutPath} workflowId={getPopoutWorkflowId()} />
+        <ConflictDialog />
+        <ConfirmDialog />
+        <Notices />
+      </>
+    );
+  }
 
   // No theme adoption on open. The theme is global — Swift keeps one value in
   // UserDefaults and has no per-workflow look at all (SWIFT-AUDIT §4) — so

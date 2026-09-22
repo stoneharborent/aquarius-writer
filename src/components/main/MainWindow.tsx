@@ -15,7 +15,7 @@ import { HtmlViewer } from "@/components/viewers/HtmlViewer";
 import { VideoViewer } from "@/components/viewers/VideoViewer";
 import { SPLIT_MIN, useSplit, type SplitPane } from "@/state/splitStore";
 import { GhostSlot } from "@/components/popout/GhostSlot";
-import { usePopout } from "@/state/popoutStore";
+import { popoutKey, usePopout } from "@/state/popoutStore";
 import { Backlinks } from "@/components/notes/Backlinks";
 import { ManuscriptView } from "@/components/manuscript/ManuscriptView";
 import { ManuscriptHome } from "@/components/manuscript/ManuscriptHome";
@@ -169,12 +169,15 @@ export function MainWindow() {
  */
 function SplitHost() {
   const selectedPath = useVault((s) => s.selectedPath);
-  const isPopped = usePopout((s) => (selectedPath ? s.popped.has(selectedPath) : false));
+  const workflowId = useVault((s) => s.current?.id);
+  const isPopped = usePopout((s) =>
+    selectedPath && workflowId ? s.popped.has(popoutKey(workflowId, selectedPath)) : false);
   const secondaryPath = useSplit((s) => s.secondaryPath);
   const reference = useSplit((s) => s.reference);
   const active = useSplit((s) => s.active);
   const ratio = useSplit((s) => s.ratio);
-  const secondaryPopped = usePopout((s) => (secondaryPath ? s.popped.has(secondaryPath) : false));
+  const secondaryPopped = usePopout((s) =>
+    secondaryPath && workflowId ? s.popped.has(popoutKey(workflowId, secondaryPath)) : false);
 
   const host = useRef<HTMLDivElement>(null);
   const [hostWidth, setHostWidth] = useState(0);
@@ -779,11 +782,12 @@ function NotePane({ workflowId, path, pane = "primary", readOnly = false }: {
 
 function PopoutButton({ path }: { path: string }) {
   const popOut = usePopout((s) => s.popOut);
+  const workflowId = useVault((s) => s.current?.id);
   return (
     <button
       className="mw-popout-btn"
       title="Pop out (⌃⌘O)"
-      onClick={() => popOut(path)}
+      onClick={() => { if (workflowId) void popOut(workflowId, path); }}
     >↗</button>
   );
 }

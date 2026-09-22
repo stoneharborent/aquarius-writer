@@ -619,10 +619,16 @@ pub fn vault_set_daily_goal(
 // ── watching ─────────────────────────────────────────────────────────────
 
 #[tauri::command]
-pub fn vault_watch_start(app: AppHandle, state: State<'_, AppState>, workflow_id: String) -> R<()> {
+pub fn vault_watch_start(
+    app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    workflow_id: String,
+) -> R<()> {
     let root = root_of(&state, &workflow_id)?;
     let mut watches = state.watches.lock().unwrap();
-    if watches.contains_key(&workflow_id) {
+    if let Some(entry) = watches.get_mut(&workflow_id) {
+        entry.windows.insert(window.label().to_string());
         return Ok(());
     }
     let handle = app.clone();
@@ -634,13 +640,16 @@ pub fn vault_watch_start(app: AppHandle, state: State<'_, AppState>, workflow_id
         let _ = handle.emit(CHANGE_EVENT, serde_json::json!({ "workflowId": &id }));
     })
     .map_err(io)?;
-    watches.insert(workflow_id, watch);
+    let windows = std::iter::once(window.label().to_string()).collect();
+    watches.insert(workflow_id, crate::state::SharedWatch { watch, windows });
     Ok(())
 }
 
+/// This window is done with the workflow. The watch itself only stops when no
+/// other window still has it open.
 #[tauri::command]
-pub fn vault_watch_stop(state: State<'_, AppState>, workflow_id: String) -> R<()> {
-    state.watches.lock().unwrap().remove(&workflow_id);
+pub fn vault_watch_stop(window: tauri::Window, state: State<'_, AppState>, workflow_id: String) -> R<()> {
+    state.unwatch(&workflow_id, window.label());
     Ok(())
 }
 

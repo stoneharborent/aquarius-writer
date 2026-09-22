@@ -60,4 +60,4 @@ function harness() {
     failSnapshots: () => { snapshotError = new Error('disk full'); },
   };
 }
-module.exports = { harness, deferred, workflow };
+module.exports = { harness, deferred, workflow, source, create };

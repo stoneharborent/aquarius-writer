@@ -74,8 +74,12 @@ interface VaultState {
   // actions
   bootstrap: () => Promise<void>;
   fetchWorkflows: () => Promise<void>;
-  /** `quiet` suppresses the failure toast — boot uses it, clicks do not. */
-  openWorkflow: (id: string, opts?: { quiet?: boolean }) => Promise<void>;
+  /**
+   * `quiet` suppresses the failure toast — boot uses it, clicks do not.
+   * `remember: false` leaves `aq.lastWorkflow` alone: a popout opens the vault
+   * it was handed, and must not change which one the next launch returns to.
+   */
+  openWorkflow: (id: string, opts?: { quiet?: boolean; remember?: boolean }) => Promise<void>;
   closeWorkflow: () => Promise<void>;
   /// Pick a folder and open it as a workflow. False when nothing opened —
   /// either the writer dismissed the picker or it failed (and said so).
@@ -542,7 +546,7 @@ export const useVault = create<VaultState>((set, get) => ({
           activeManuscriptId: workflow.manuscripts[0]?.id ?? null,
           view: "editor",
         });
-        writeLastWorkflow(workflow.id);
+        if (opts?.remember !== false) writeLastWorkflow(workflow.id);
         startWatching(workflow.id);
       } catch (e) {
         set({ loading: false, error: (e as Error).message });

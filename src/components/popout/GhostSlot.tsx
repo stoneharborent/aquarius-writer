@@ -7,6 +7,7 @@ import "./GhostSlot.css";
 export function GhostSlot({ path }: { path: string }) {
   const reattach = usePopout((s) => s.reattach);
   const tree = useVault((s) => s.tree);
+  const workflowId = useVault((s) => s.current?.id);
   const fileName = path.split("/").pop() ?? path;
   const node = findNode(tree, path);
   const title = (node?.frontmatter?.title as string | undefined) ?? fileName;
@@ -16,7 +17,7 @@ export function GhostSlot({ path }: { path: string }) {
       <div className="ghost-eyebrow">Detached window</div>
       <div className="ghost-title">{title}</div>
       <div className="ghost-path">{path}</div>
-      <button className="ghost-reattach" onClick={() => reattach(path)}>
+      <button className="ghost-reattach" onClick={() => { if (workflowId) reattach(workflowId, path); }}>
         ⌃⌘O · reattach to host
       </button>
       <div className="ghost-hint">
