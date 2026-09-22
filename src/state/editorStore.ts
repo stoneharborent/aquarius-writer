@@ -152,17 +152,25 @@ function conflictCopyName(path: string): { parent: string; name: string; kind: "
 /** Saves in flight, one per path. Never two writes to the same file at once. */
 const inflight = new Map<string, Promise<void>>();
 /** Opens in flight, so two clicks on the same row read the file once. */
-const opening = new Map<string, Promise<void>>();
+const opening = new Map<string, { workflowId: string; promise: Promise<void> }>();
+const releasing = new Set<string>();
 let nextSeq = 1;
 
 export const useEditor = create<EditorState>((set, get) => ({
   docs: {},
 
   async open(workflowId, path) {
+    if (releasing.has(workflowId)) return;
+    const pending = opening.get(path);
+    if (pending) {
+      if (pending.workflowId === workflowId) return pending.promise;
+      // Another vault's read is not an answer to this request. Let it finish,
+      // then re-evaluate ownership rather than displaying its buffer as ours.
+      await pending.promise.catch(() => {});
+      return get().open(workflowId, path);
+    }
     const existing = get().docs[path];
     if (existing && existing.workflowId === workflowId) return;
-    const pending = opening.get(path);
-    if (pending) return pending;
 
     const run = (async () => {
       if (existing) {
@@ -177,6 +185,7 @@ export const useEditor = create<EditorState>((set, get) => ({
         if (stale && stale.workflowId !== workflowId) get().evict(path);
       }
       const { content, stamp } = await vault().readFileStamped(workflowId, path);
+      if (releasing.has(workflowId)) return;
       const parsed = parse(content);
       set((s) => ({
         docs: {
@@ -203,11 +212,11 @@ export const useEditor = create<EditorState>((set, get) => ({
       // already include it.
       void useSessions.getState().note(workflowId, path, countWords(parsed.body));
     })();
-    opening.set(path, run);
+    opening.set(path, { workflowId, promise: run });
     try {
       await run;
     } finally {
-      if (opening.get(path) === run) opening.delete(path);
+      if (opening.get(path)?.promise === run) opening.delete(path);
     }
   },
 
@@ -276,18 +285,24 @@ export const useEditor = create<EditorState>((set, get) => ({
   },
 
   async releaseWorkflow(workflowId) {
-    const mine = Object.values(get().docs).filter((d) => d.workflowId === workflowId);
-    await Promise.all(mine.filter((d) => isDirty(d)).map((d) => get().flushSave(d.path)));
-    for (const d of mine) {
-      const live = get().docs[d.path];
-      if (!live || live.workflowId !== workflowId) continue;
-      if (isDirty(live)) {
-        // The save failed or is waiting on the conflict dialog. Keep the
-        // buffer: evicting it is the one thing that would lose the text.
-        notices.fail(`${d.path} has unsaved text that could not be written`, "it stays open until it saves");
-        continue;
+    releasing.add(workflowId);
+    try {
+      // A read started before the switch must not publish a buffer afterwards.
+      await Promise.allSettled([...opening.values()]
+        .filter((entry) => entry.workflowId === workflowId)
+        .map((entry) => entry.promise));
+      const mine = Object.values(get().docs).filter((d) => d.workflowId === workflowId);
+      await Promise.all(mine.filter((d) => isDirty(d) || inflight.has(d.path))
+        .map((d) => get().flushSave(d.path)));
+      const live = Object.values(get().docs).filter((d) => d.workflowId === workflowId);
+      const unsaved = live.filter(isDirty);
+      if (unsaved.length) {
+        // Do not leave the workflow or evict even its clean buffers on failure.
+        throw new Error(`${unsaved.length} document(s) could not be saved. Resolve the conflict or storage error before leaving this workflow.`);
       }
-      get().evict(d.path);
+      for (const doc of live) get().evict(doc.path);
+    } finally {
+      releasing.delete(workflowId);
     }
   },
 
@@ -385,7 +400,7 @@ export const useEditor = create<EditorState>((set, get) => ({
   async resolveConflict(path, choice) {
     const doc = get().docs[path];
     const pending = useConflict.getState().pending;
-    if (!doc || !pending || pending.path !== path) return;
+    if (!doc || !pending || pending.path !== path || pending.workflowId !== doc.workflowId) return;
     const { workflowId } = doc;
     const mine = pending.mine;
     const theirs = pending.theirs;

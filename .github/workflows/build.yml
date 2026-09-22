@@ -250,6 +250,9 @@ jobs:
       # ---- Checks -----------------------------------------------------------
       # Run before the slow part, so a broken backend fails in two minutes
       # rather than twenty.
+      - name: Run editor safety tests
+        run: npm test
+
       - name: Run the Rust tests
         working-directory: src-tauri
         env:

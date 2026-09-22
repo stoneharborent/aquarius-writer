@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.6.0",
   "type": "module",
-  "description": "Aquarius Writer — local-first desktop writing studio",
+  "description": "Aquarius Writer \u2014 local-first desktop writing studio",
   "scripts": {
     "nosync": "bash scripts/nosync-link.sh",
     "postinstall": "bash scripts/nosync-link.sh",
@@ -12,7 +12,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "tauri build",
+    "test": "node --test tests/*.test.cjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.2",

@@ -76,7 +76,7 @@ interface VaultState {
   fetchWorkflows: () => Promise<void>;
   /** `quiet` suppresses the failure toast — boot uses it, clicks do not. */
   openWorkflow: (id: string, opts?: { quiet?: boolean }) => Promise<void>;
-  closeWorkflow: () => void;
+  closeWorkflow: () => Promise<void>;
   /// Pick a folder and open it as a workflow. False when nothing opened —
   /// either the writer dismissed the picker or it failed (and said so).
   addWorkflowFromFolder: () => Promise<boolean>;
@@ -163,6 +163,14 @@ const LAST_WORKFLOW_KEY = "aq.lastWorkflow";
 /// Re-entrancy guard for `bootstrap` — React StrictMode double-invokes mount
 /// effects in dev, and `booted` only flips when the attempt finishes.
 let bootStarted = false;
+// Serialize requests so a slower earlier open cannot replace a newer vault.
+let transitionTail: Promise<void> = Promise.resolve();
+function transition(run: () => Promise<void>): Promise<void> {
+  const next = transitionTail.then(run, run);
+  transitionTail = next.catch(() => {});
+  return next;
+}
+
 function readLastWorkflow(): string | null {
   try { return localStorage.getItem(LAST_WORKFLOW_KEY); } catch { return null; }
 }
@@ -496,62 +504,72 @@ export const useVault = create<VaultState>((set, get) => ({
   },
 
   async openWorkflow(id, opts) {
-    const quiet = opts?.quiet === true;
-    set({ loading: true, error: null });
-    // The previous vault's buffers are keyed by relative path, and the next
-    // vault may have the same paths. Save and drop them first (AW-001).
-    const previous = get().current;
-    if (previous && previous.id !== id) {
-      await useEditor.getState().releaseWorkflow(previous.id);
-    }
-    try {
-      const { workflow, tree } = await vault().loadWorkflow(id);
-      // Version history, comments and trash for this workflow. Awaited so the
-      // panels that read them synchronously have data on first render.
+    return transition(async () => {
+      const quiet = opts?.quiet === true;
+      set({ loading: true, error: null });
       try {
-        await hydrateAux(workflow.id);
+        const { workflow, tree } = await vault().loadWorkflow(id);
+        // Version history, comments and trash for this workflow. Awaited so the
+        // panels that read them synchronously have data on first render.
+        try {
+          await hydrateAux(workflow.id);
+        } catch (e) {
+          console.error("aux state failed to load:", e);
+        }
+        // Prepare the destination first. A load failure must leave the current
+        // vault and its editor buffers usable. A save failure aborts the switch.
+        const previous = get().current;
+        if (previous && previous.id !== id) {
+          await useEditor.getState().releaseWorkflow(previous.id);
+          useSplit.getState().closeSplit();
+        }
+        // After the hydration, never before it: the starred list arrives with the
+        // rest of the aux snapshot.
+        useFavorites.getState().load(workflow.id);
+        // Today's words and the last fortnight. Not awaited — the panel is an
+        // overlay nobody is looking at yet, and a vault should open at the speed
+        // of its tree.
+        void useSessions
+          .getState()
+          .load(workflow.id, workflow.goals?.dailyWords ?? DEFAULT_GOAL);
+        set({
+          current: workflow,
+          tree,
+          loading: false,
+          selectedPath: workflow.manuscripts[0]?.chapterOrder[0] ?? null,
+          activeDraftId:
+            workflow.drafts.find((d) => d.active)?.id ?? workflow.drafts[0]?.id ?? null,
+          activeManuscriptId: workflow.manuscripts[0]?.id ?? null,
+          view: "editor",
+        });
+        writeLastWorkflow(workflow.id);
+        startWatching(workflow.id);
       } catch (e) {
-        console.error("aux state failed to load:", e);
+        set({ loading: false, error: (e as Error).message });
+        // Boot tries every remembered workflow in turn and the ones that fail are
+        // ordinary — a vault on an unplugged drive, a folder that got moved. Only
+        // a workflow the writer just asked for is worth interrupting them about.
+        if (quiet) logToShell("error", `could not open workflow ${id}:`, e);
+        else notices.fail("Could not open that workflow", e);
       }
-      // After the hydration, never before it: the starred list arrives with the
-      // rest of the aux snapshot.
-      useFavorites.getState().load(workflow.id);
-      // Today's words and the last fortnight. Not awaited — the panel is an
-      // overlay nobody is looking at yet, and a vault should open at the speed
-      // of its tree.
-      void useSessions
-        .getState()
-        .load(workflow.id, workflow.goals?.dailyWords ?? DEFAULT_GOAL);
-      set({
-        current: workflow,
-        tree,
-        loading: false,
-        selectedPath: workflow.manuscripts[0]?.chapterOrder[0] ?? null,
-        activeDraftId:
-          workflow.drafts.find((d) => d.active)?.id ?? workflow.drafts[0]?.id ?? null,
-        activeManuscriptId: workflow.manuscripts[0]?.id ?? null,
-        view: "editor",
-      });
-      writeLastWorkflow(workflow.id);
-      startWatching(workflow.id);
-    } catch (e) {
-      set({ loading: false, error: (e as Error).message });
-      // Boot tries every remembered workflow in turn and the ones that fail are
-      // ordinary — a vault on an unplugged drive, a folder that got moved. Only
-      // a workflow the writer just asked for is worth interrupting them about.
-      if (quiet) logToShell("error", `could not open workflow ${id}:`, e);
-      else notices.fail("Could not open that workflow", e);
-    }
+    });
   },
 
-  closeWorkflow() {
-    const closing = get().current?.id;
-    if (closing) void useEditor.getState().releaseWorkflow(closing);
-    stopWatching();
-    writeLastWorkflow(null);
-    useFavorites.getState().clear();
-    useSessions.getState().clear();
-    set({ current: null, tree: null, selectedPath: null });
+  async closeWorkflow() {
+    return transition(async () => {
+      try {
+        const closing = get().current?.id;
+        if (closing) await useEditor.getState().releaseWorkflow(closing);
+        stopWatching();
+        writeLastWorkflow(null);
+        useFavorites.getState().clear();
+        useSessions.getState().clear();
+        useSplit.getState().closeSplit();
+        set({ current: null, tree: null, selectedPath: null });
+      } catch (e) {
+        notices.fail("Could not close this workflow", e);
+      }
+    });
   },
 
   async refreshTree() {
@@ -559,6 +577,7 @@ export const useVault = create<VaultState>((set, get) => ({
     if (!id) return;
     try {
       const { workflow, tree } = await vault().loadWorkflow(id);
+      if (get().current?.id !== id) return;
       // Deliberately narrow: the selection, the view mode and the open editors
       // all survive an external edit. Only the tree and the metadata change —
       // plus the two manifest cursors, which have to stay pointing at records
