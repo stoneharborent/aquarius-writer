@@ -491,6 +491,7 @@ over. It:
    | File | What it is |
    |---|---|
    | `AquariusWriter-0.1.2-x86_64.AppImage` | the Linux / AquariusOS build |
+   | `AquariusWriter-0.1.2-aarch64.AppImage` | AquariusOS on an Apple Silicon Mac (from the first release after v0.6.0) |
    | `AquariusWriter-0.1.2-arm64.zip` | the Mac build, Apple Silicon |
    | `SHA256SUMS.txt` | the fingerprints, to prove a download is intact |
 

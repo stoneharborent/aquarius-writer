@@ -209,8 +209,19 @@ pub struct ReleaseAssets {
 /// `Aquarius Writer_0.2.0_amd64.AppImage`, spaces and all. The release job in
 /// `.github/workflows/build.yml` renames it to this. If that renaming step ever
 /// changes, this has to change with it or every update will 404.
+///
+/// There is one per kind of processor: `x86_64` for ordinary PCs, `aarch64` for
+/// AquariusOS on Apple Silicon Macs. An app only ever asks for its own kind,
+/// because the other one could not run on the machine it is on.
 pub fn appimage_asset_name(version: &str) -> Result<String, String> {
-    Ok(format!("AquariusWriter-{}-x86_64.AppImage", normalize_version(version)?))
+    appimage_asset_name_for(version, APPIMAGE_ARCH)
+}
+
+/// The processor name in this build's own download.
+const APPIMAGE_ARCH: &str = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
+
+fn appimage_asset_name_for(version: &str, arch: &str) -> Result<String, String> {
+    Ok(format!("AquariusWriter-{}-{arch}.AppImage", normalize_version(version)?))
 }
 
 pub fn release_assets(version: &str) -> Result<ReleaseAssets, String> {
@@ -720,11 +731,23 @@ mod tests {
 
     #[test]
     fn the_asset_names_match_what_the_release_workflow_publishes() {
+        assert_eq!(
+            appimage_asset_name_for("v0.2.0", "x86_64").unwrap(),
+            "AquariusWriter-0.2.0-x86_64.AppImage"
+        );
+        assert_eq!(
+            appimage_asset_name_for("v0.2.0", "aarch64").unwrap(),
+            "AquariusWriter-0.2.0-aarch64.AppImage"
+        );
+        // Each build asks for the download made for its own processor.
         let a = release_assets("v0.2.0").unwrap();
-        assert_eq!(a.asset_name, "AquariusWriter-0.2.0-x86_64.AppImage");
+        assert_eq!(a.asset_name, format!("AquariusWriter-0.2.0-{}.AppImage", std::env::consts::ARCH));
         assert_eq!(
             a.appimage_url,
-            "https://github.com/stoneharborent/aquarius-writer/releases/download/v0.2.0/AquariusWriter-0.2.0-x86_64.AppImage"
+            format!(
+                "https://github.com/stoneharborent/aquarius-writer/releases/download/v0.2.0/{}",
+                a.asset_name
+            )
         );
         assert_eq!(
             a.checksums_url,
@@ -854,7 +877,7 @@ mod tests {
             let digest = "a".repeat(64);
             Self {
                 payload: "an appimage".into(),
-                manifest: format!("{digest}  ./AquariusWriter-0.2.0-x86_64.AppImage\n"),
+                manifest: format!("{digest}  ./{}\n", appimage_asset_name("0.2.0").unwrap()),
                 digest,
                 fail_at: None,
             }
@@ -1054,7 +1077,7 @@ mod tests {
         swap_current(t.path(), "0.1.0").unwrap();
 
         let mut io = FakeIo::good();
-        io.manifest = format!("{}  ./AquariusWriter-0.2.0-x86_64.AppImage\n", "b".repeat(64));
+        io.manifest = format!("{}  ./{}\n", "b".repeat(64), appimage_asset_name("0.2.0").unwrap());
 
         let err = install_update(t.path(), "0.2.0", &io, &SilentProgress).unwrap_err();
         assert!(err.contains("checksum"), "{err}");
