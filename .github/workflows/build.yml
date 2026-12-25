@@ -10,18 +10,22 @@
 # it takes the two files it just built, renames them, checksums them, and
 # publishes them as a public GitHub Release. See the "release" job at the bottom.
 #
-# It builds TWO things at once, on two different machines:
+# It builds THREE things at once, on three different machines:
 #
 #   Linux  (ubuntu-24.04)  ->  Aquarius_Writer_..._amd64.AppImage
 #                              The AquariusOS build. An AppImage is one single
 #                              file: download it, mark it executable, run it.
 #                              Nothing to install.
 #
+#   Linux  (ubuntu-24.04-arm) -> Aquarius_Writer_..._aarch64.AppImage
+#                              The same app for AquariusOS on Apple Silicon
+#                              Macs, whose processors are the ARM kind.
+#
 #   macOS  (macos-14)      ->  Aquarius Writer.app  (zipped)
 #                              The Mac build, for testing on Royce's own
 #                              machine.
 #
-# When a run finishes, both land at the bottom of that run's page under
+# When a run finishes, all three land at the bottom of that run's page under
 # "Artifacts", as .zip downloads. They are kept for 14 days.
 #
 # WHY LINUX HAS TO BE BUILT HERE AND NOT ON THE MAC: a Tauri Linux build links
@@ -113,6 +117,15 @@ jobs:
             # Where tauri drops what it built.
             artifact-path: src-tauri/target/release/bundle/appimage/*.AppImage
 
+          # The same recipe on GitHub's ARM machine, for AquariusOS on Apple
+          # Silicon Macs. Same Ubuntu, so everything said above holds here too.
+          # An AppImage for ARM has to be built ON an ARM machine.
+          - os: ubuntu-24.04-arm
+            label: Linux ARM (AppImage)
+            bundles: appimage
+            artifact: aquarius-writer-linux-arm-appimage
+            artifact-path: src-tauri/target/release/bundle/appimage/*.AppImage
+
           # macos-14 is Apple Silicon (arm64), which is what Royce's Mac is.
           # An Intel Mac would need a second entry with macos-13.
           # The path is the *.zip, not the *.app, because a .app is a folder —
@@ -175,7 +188,7 @@ jobs:
       # 4.0, and pointing at the wrong one is the classic Tauri-on-Linux build
       # failure.
       - name: Install the Linux build libraries
-        if: matrix.os == 'ubuntu-24.04'
+        if: runner.os == 'Linux'
         run: |
           set -euxo pipefail
           sudo apt-get update
@@ -190,7 +203,9 @@ jobs:
             curl \
             wget \
             file \
-            patchelf
+            patchelf \
+            xdg-utils \
+            xvfb
 
       # ---- Toolchains -------------------------------------------------------
       - name: Install Rust (stable)
@@ -272,6 +287,40 @@ jobs:
       - name: Build the app
         run: npm run tauri:build -- --bundles ${{ matrix.bundles }}
 
+      # ---- Does it really start? ---------------------------------------------
+      # Plain English: unpack the AppImage the way AquariusOS does, open it on a
+      # pretend screen, and make sure it is still running fifteen seconds later.
+      - name: Start the Linux app once
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          appimage=("$PWD"/src-tauri/target/release/bundle/appimage/*.AppImage)
+          [ "${#appimage[@]}" -eq 1 ]
+          mkdir -p "${RUNNER_TEMP}/start-check"
+          cd "${RUNNER_TEMP}/start-check"
+          chmod +x "${appimage[0]}"
+          "${appimage[0]}" --appimage-extract > /dev/null
+          status=0
+          HOME="${RUNNER_TEMP}/start-check" timeout 15 \
+            xvfb-run --auto-servernum dbus-run-session -- \
+            squashfs-root/AppRun > start.log 2>&1 || status=$?
+          cat start.log
+          # 124 is `timeout` saying "it was still running, so I stopped it".
+          if [ "$status" -ne 124 ]; then
+            echo "::error::The app stopped by itself (exit ${status})."
+            exit 1
+          fi
+
+      # Linux on Apple Silicon hands out memory in 16 KB pages; GitHub's ARM
+      # machines use 4 KB ones, so the start check above cannot notice a file
+      # that only fits 4 KB pages. This reads the answer out of every program
+      # and library in the app instead: each has to be laid out for 16 KB or
+      # more, or the Mac would refuse to load it.
+      - name: Check the ARM app fits a Mac's memory pages
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: python3 scripts/check-page-size.py "${RUNNER_TEMP}/start-check/squashfs-root"
+
       # ---- Hand-off ---------------------------------------------------------
       # A .app is a folder, and upload-artifact would silently flatten it and
       # lose the executable bit. Zipping it first keeps it a working app.
@@ -323,7 +372,7 @@ jobs:
   release:
     name: Publish the release
     needs: build
-    # `needs: build` waits for BOTH matrix legs. If the Mac build fails, no
+    # `needs: build` waits for ALL the matrix legs. If the Mac build fails, no
     # release is published at all — a release missing half its files is worse
     # than no release.
     if: startsWith(github.ref, 'refs/tags/v')
@@ -358,6 +407,7 @@ jobs:
       # the same one Aquarius Editor uses:
       #
       #   AquariusWriter-<version>-x86_64.AppImage   (Linux, the AquariusOS one)
+      #   AquariusWriter-<version>-aarch64.AppImage  (AquariusOS on a Mac)
       #   AquariusWriter-<version>-arm64.zip         (macOS, Apple Silicon)
       #
       # Renaming an AppImage is safe: it is one self-contained file and nothing
@@ -374,10 +424,15 @@ jobs:
           mkdir -p release-files
 
           appimage=(artifacts/aquarius-writer-linux-appimage/*.AppImage)
+          arm_appimage=(artifacts/aquarius-writer-linux-arm-appimage/*.AppImage)
           mac_zip=(artifacts/aquarius-writer-macos-app/*.zip)
 
           if [ "${#appimage[@]}" -ne 1 ]; then
             echo "::error::Expected exactly one .AppImage, found ${#appimage[@]}."
+            exit 1
+          fi
+          if [ "${#arm_appimage[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one ARM .AppImage, found ${#arm_appimage[@]}."
             exit 1
           fi
           if [ "${#mac_zip[@]}" -ne 1 ]; then
@@ -386,6 +441,7 @@ jobs:
           fi
 
           mv "${appimage[0]}" "release-files/AquariusWriter-${version}-x86_64.AppImage"
+          mv "${arm_appimage[0]}" "release-files/AquariusWriter-${version}-aarch64.AppImage"
           mv "${mac_zip[0]}"  "release-files/AquariusWriter-${version}-arm64.zip"
 
           # An AppImage has to be executable to run. Uploading and downloading
@@ -451,7 +507,8 @@ jobs:
           | You are on | Download |
           |---|---|
           | **AquariusOS, or any Linux PC/handheld** | \`AquariusWriter-${version}-x86_64.AppImage\` |
-          | **A Mac with Apple Silicon** | \`AquariusWriter-${version}-arm64.zip\` |
+          | **AquariusOS on an Apple Silicon Mac** | \`AquariusWriter-${version}-aarch64.AppImage\` |
+          | **A Mac with Apple Silicon, running macOS** | \`AquariusWriter-${version}-arm64.zip\` |
 
           The AppImage is the whole app in one file — there is nothing to install:
 
