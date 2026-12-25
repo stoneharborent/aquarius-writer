@@ -21,7 +21,7 @@
 #                              The same app for AquariusOS on Apple Silicon
 #                              Macs, whose processors are the ARM kind.
 #
-#   macOS  (macos-14)      ->  Aquarius Writer.app  (zipped)
+#   macOS  (macos-15)      ->  Aquarius Writer.app  (zipped)
 #                              The Mac build, for testing on Royce's own
 #                              machine.
 #
@@ -126,11 +126,11 @@ jobs:
             artifact: aquarius-writer-linux-arm-appimage
             artifact-path: src-tauri/target/release/bundle/appimage/*.AppImage
 
-          # macos-14 is Apple Silicon (arm64), which is what Royce's Mac is.
+          # macos-15 (GitHub has retired macos-14) is Apple Silicon (arm64), which is what Royce's Mac is.
           # An Intel Mac would need a second entry with macos-13.
           # The path is the *.zip, not the *.app, because a .app is a folder —
           # see the "Zip the Mac app" step below.
-          - os: macos-14
+          - os: macos-15
             label: macOS (.app)
             bundles: app
             artifact: aquarius-writer-macos-app
@@ -325,7 +325,7 @@ jobs:
       # A .app is a folder, and upload-artifact would silently flatten it and
       # lose the executable bit. Zipping it first keeps it a working app.
       - name: Zip the Mac app
-        if: matrix.os == 'macos-14'
+        if: runner.os == 'macOS'
         working-directory: src-tauri/target/release/bundle/macos
         run: ditto -c -k --sequesterRsrc --keepParent "Aquarius Writer.app" "Aquarius Writer.app.zip"
 
